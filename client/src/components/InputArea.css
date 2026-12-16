@@ -1,9 +1,113 @@
+.input-wrap {
+  background: white;
+  border-top: 1px solid #e5e7eb;
+  transition: background 0.2s;
+}
+
+.input-wrap.dragging {
+  background: #eef2ff;
+  outline: 2px dashed #6366f1;
+  outline-offset: -6px;
+}
+
+.attach-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px 0;
+}
+
+.attach-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 4px 6px 4px 4px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #f9fafb;
+  font-size: 12px;
+}
+
+.attach-chip img {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+.attach-icon {
+  font-size: 20px;
+  padding: 0 4px;
+}
+
+.attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-remove {
+  border: none;
+  background: transparent;
+  color: #9ca3af;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.attach-remove:hover {
+  color: #ef4444;
+}
+
+.attach-status {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.attach-error {
+  font-size: 12px;
+  color: #dc2626;
+}
+
 .input-area {
   display: flex;
   gap: 10px;
   padding: 16px;
+}
+
+.input-tools {
+  display: flex;
+  gap: 6px;
+  align-self: flex-end;
+}
+
+.tool-btn {
+  height: 40px;
+  padding: 0 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
   background: white;
-  border-top: 1px solid #e5e7eb;
+  color: #4b5563;
+  font-size: 14px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.2s;
+}
+
+.tool-btn:hover:not(:disabled) {
+  border-color: #4f46e5;
+}
+
+.tool-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.tool-btn.web.on {
+  background: #eef2ff;
+  border-color: #4f46e5;
+  color: #4f46e5;
 }
 
 .input {
@@ -14,6 +118,12 @@
   font-size: 14px;
   outline: none;
   transition: border-color 0.2s;
+  resize: none;
+  field-sizing: content;
+  min-height: 40px;
+  max-height: 200px;
+  font-family: inherit;
+  line-height: 1.5;
 }
 
 .input:focus {
@@ -42,4 +152,17 @@
 .send-btn:disabled {
   background: #a5b4fc;
   cursor: not-allowed;
+}
+
+.send-btn {
+  align-self: flex-end;
+  height: 40px;
+}
+
+.send-btn.stop {
+  background: #ef4444;
+}
+
+.send-btn.stop:hover {
+  background: #dc2626;
 }

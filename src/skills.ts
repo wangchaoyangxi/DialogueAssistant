@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import os from "os";
+import config from "./config";
 
 // ==================== 类型定义 ====================
 
@@ -85,23 +85,46 @@ const weatherSkill: Skill = {
 // 需要走确认流程的 Skill（在 chatbot.ts 中检查）
 export const SKILL_CONFIRM_SET = new Set(["delete_file"]);
 
+// 解析出真实路径（跟随符号链接），并确认落在允许的目录内
+function resolveAllowedPath(input: string): string {
+  if (!input) throw new Error("路径不能为空");
+  const roots = config.fsRoots.map((r) => {
+    try { return fs.realpathSync(r); } catch { return path.resolve(r); }
+  });
+  // 相对路径按第一个允许目录解析
+  const abs = path.isAbsolute(input) ? input : path.join(roots[0], input);
+  let real: string;
+  try {
+    real = fs.realpathSync(abs);
+  } catch {
+    throw new Error(`路径不存在：${input}`);
+  }
+  const norm = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const ok = roots.some((root) => {
+    const rel = path.relative(norm(root), norm(real));
+    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  });
+  if (!ok) throw new Error(`只允许操作这些目录内的文件：${roots.join("、")}`);
+  return real;
+}
+
 const deleteFileSkill: Skill = {
   definition: {
     type: "function",
     function: {
       name: "delete_file",
-      description: "删除指定路径的文件或空目录。需要用户确认后才会执行。",
+      description: "删除允许目录内的文件或空目录，需要用户确认后才会执行。",
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string", description: "要删除的文件或目录的完整路径" },
+          path: { type: "string", description: "要删除的文件或目录路径，必须在允许的目录内" },
         },
         required: ["path"],
       },
     },
   },
   async execute(args) {
-    const target = args.path as string;
+    const target = resolveAllowedPath(String(args.path ?? ""));
     const stat = fs.statSync(target);
     if (stat.isDirectory()) {
       fs.rmdirSync(target);
@@ -112,14 +135,10 @@ const deleteFileSkill: Skill = {
   },
 };
 
-// ==================== 自动扫描搜索文件 ====================
+// ==================== 搜索文件 ====================
 
 // 跳过这些目录（太大或无意义）
-const SKIP_DIRS = new Set([
-  "node_modules", ".git", "dist", "build", ".cache",
-  "Windows", "Program Files", "Program Files (x86)",
-  "$Recycle.Bin", "System Volume Information",
-]);
+const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".cache"]);
 
 function scanFiles(
   dir: string,
@@ -139,6 +158,7 @@ function scanFiles(
   }
   for (const entry of entries) {
     if (results.length >= maxResults) return;
+    if (entry.isSymbolicLink()) continue;  // 不跟随符号链接，避免跳出允许目录
     if (entry.isDirectory()) {
       if (!SKIP_DIRS.has(entry.name)) {
         scanFiles(path.join(dir, entry.name), keyword, ext, maxDepth, results, maxResults, depth + 1);
@@ -159,7 +179,7 @@ const searchFilesAutoSkill: Skill = {
     type: "function",
     function: {
       name: "search_files_auto",
-      description: "在电脑常用目录（桌面、文档、下载、D盘等）中自动扫描搜索文件，无需用户指定目录。",
+      description: "在允许访问的目录内按文件名关键词和扩展名搜索文件。",
       parameters: {
         type: "object",
         properties: {
@@ -173,28 +193,15 @@ const searchFilesAutoSkill: Skill = {
   async execute(args) {
     const keyword = (args.keyword as string) ?? "";
     const ext     = (args.ext     as string) ?? "";
-    const home = os.homedir();
-
-    // 优先搜索常用目录，再兜底搜 D:\
-    const searchRoots = [
-      path.join(home, "Desktop"),
-      path.join(home, "Documents"),
-      path.join(home, "Downloads"),
-      home,
-      "D:\\",
-      "C:\\Users",
-    ];
 
     const results: string[] = [];
-    for (const root of searchRoots) {
+    for (const root of config.fsRoots) {
       if (!fs.existsSync(root)) continue;
-      // 根目录层级限浅，用户目录可以稍深
-      const depth = root === "D:\\" || root === "C:\\Users" ? 3 : 5;
-      scanFiles(root, keyword, ext, depth, results, 50);
+      scanFiles(root, keyword, ext, 6, results, 50);
       if (results.length >= 50) break;
     }
 
-    if (results.length === 0) return "未找到匹配的文件。";
+    if (results.length === 0) return `在允许的目录（${config.fsRoots.join("、")}）中未找到匹配的文件。`;
     return `找到 ${results.length} 个文件：\n` + results.join("\n");
   },
 };

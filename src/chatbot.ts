@@ -1,62 +1,143 @@
 import config from "./config";
 import { TOOLS as SKILL_TOOLS, executeSkill, SKILL_CONFIRM_SET, type SkillContext } from "./skills";
+import { WEB_SKILLS } from "./web";
 import { getMcpTools, callMcpTool } from "./mcp/client";
 import { reverseGeocode } from "./mcp/geocode";
+import { getSession, saveSession, makeTitle, type Attachment, type Message, type ToolCall } from "./sessions";
+import { toApiMessages, hasImages, isVisionError } from "./attachments";
 
-type Role = "user" | "assistant" | "system" | "tool";
-type Message = { role: Role; content: string; tool_call_id?: string; tool_calls?: ToolCall[] };
-type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string } };
+// 推送给前端的事件，每个事件序列化为一条 SSE data
+export type ChatEvent =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "clear" }
+  | { type: "tool"; name: string; summary: string }
+  | { type: "notice"; message: string }
+  | { type: "confirm"; request: ConfirmRequest };
+
+export interface ChatOptions {
+  model?: string;
+  location?: { lat: number; lon: number };
+  attachments?: Attachment[];
+  webSearch?: boolean;
+  regenerate?: boolean;
+  signal?: AbortSignal;
+}
 
 // ==================== 合并所有工具 ====================
 
-async function getAllTools() {
+const WEB_TOOL_NAMES = new Set(WEB_SKILLS.map((s) => s.definition.function.name));
+
+async function getAllTools(webSearch: boolean) {
   const mcpTools = await getMcpTools().catch(() => []);  // MCP 不可用时降级
-  return [...SKILL_TOOLS, ...mcpTools];
+  const web = webSearch ? WEB_SKILLS.map((s) => s.definition) : [];
+  return [...SKILL_TOOLS, ...web, ...mcpTools];
 }
 
-// ==================== 对话历史 ====================
+// ==================== 模型能力 ====================
 
-const sessionHistories = new Map<string, Message[]>();
+const OLLAMA_PREFIX = "ollama/";
 
-function getHistory(sessionId: string): Message[] {
-  if (!sessionHistories.has(sessionId)) {
-    sessionHistories.set(sessionId, []);
+// 不支持工具调用的 Ollama 模型，记住后不再带 tools 请求
+const ollamaNoToolModels = new Set<string>();
+// 确认不支持图片的模型（Ollama 查 capabilities，其他模型按报错记录）
+const noVisionModels = new Set<string>();
+const ollamaVisionChecked = new Set<string>();
+
+async function checkOllamaVision(realModel: string) {
+  if (ollamaVisionChecked.has(realModel)) return;
+  try {
+    const res = await fetch(`${config.ollama.baseURL}/api/show`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: realModel }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return;
+    const data = await res.json() as { capabilities?: string[] };
+    if (Array.isArray(data.capabilities)) {
+      if (!data.capabilities.includes("vision")) noVisionModels.add(OLLAMA_PREFIX + realModel);
+      ollamaVisionChecked.add(realModel);
+    }
+  } catch {
+    // 查询失败就按支持处理，真不支持时由报错兜底
   }
-  return sessionHistories.get(sessionId)!;
 }
 
 // ==================== 流式请求 ====================
 
-async function fetchStream(messages: Message[], model: string): Promise<Response> {
-  const response = await fetch(`${config.anthropic.baseURL}/chat/completions`, {
+interface StreamRequest {
+  sessionId: string;
+  messages: Message[];
+  model: string;
+  webSearch: boolean;
+  signal?: AbortSignal;
+  onNotice: (msg: string) => void;
+}
+
+async function fetchStream(req: StreamRequest): Promise<Response> {
+  const { sessionId, messages, model, webSearch, signal, onNotice } = req;
+  const isOllama = model.startsWith(OLLAMA_PREFIX);
+  const realModel = isOllama ? model.slice(OLLAMA_PREFIX.length) : model;
+  const url = isOllama
+    ? `${config.ollama.baseURL}/v1/chat/completions`
+    : `${config.anthropic.baseURL}/chat/completions`;
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (!isOllama) headers.authorization = `Bearer ${config.anthropic.apiKey}`;
+
+  const withImages = hasImages(messages);
+  if (withImages && isOllama) await checkOllamaVision(realModel);
+
+  const send = async (withTools: boolean, includeImages: boolean) => fetch(url, {
     method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "authorization": `Bearer ${config.anthropic.apiKey}`,
-    },
+    headers,
+    signal,
     body: JSON.stringify({
-      model,
+      model: realModel,
       max_tokens: config.model.maxTokens,
       temperature: config.model.temperature,
-      messages,
-      tools: await getAllTools(),
+      messages: await toApiMessages(sessionId, messages, includeImages),
+      ...(withTools ? { tools: await getAllTools(webSearch) } : {}),
       stream: true,
     }),
   });
 
-  if (!response.ok) {
+  let withTools = !ollamaNoToolModels.has(realModel);
+  let includeImages = withImages && !noVisionModels.has(model);
+  if (withImages && !includeImages) onNotice("当前模型不支持识别图片，图片已忽略，只发送文字内容。");
+
+  // 最多重试两次：一次去掉工具、一次去掉图片
+  for (let attempt = 0; ; attempt++) {
+    const response = await send(withTools, includeImages);
+    if (response.ok) return response;
+
     const err = await response.text();
+    if (attempt < 2 && isOllama && withTools && /does not support tools/i.test(err)) {
+      ollamaNoToolModels.add(realModel);
+      withTools = false;
+      continue;
+    }
+    if (attempt < 2 && includeImages && isVisionError(response.status, err)) {
+      noVisionModels.add(model);
+      includeImages = false;
+      onNotice("当前模型不支持识别图片，图片已忽略，只发送文字内容。可以换一个支持视觉的模型再试。");
+      continue;
+    }
     throw new Error(`${response.status} ${err}`);
   }
-
-  return response;
 }
 
-async function* readStream(response: Response): AsyncGenerator<{ text?: string; toolCalls?: ToolCall[] }> {
+async function* readStream(
+  response: Response
+): AsyncGenerator<{ text?: string; reasoning?: string; toolCalls?: ToolCall[] }> {
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   const pendingToolCalls: Record<number, ToolCall> = {};
+  const flushToolCalls = () => {
+    const pending = Object.values(pendingToolCalls);
+    return pending.length > 0 ? { toolCalls: pending } : null;
+  };
 
   while (true) {
     const { done, value } = await reader.read();
@@ -70,17 +151,20 @@ async function* readStream(response: Response): AsyncGenerator<{ text?: string; 
       if (!line.startsWith("data:")) continue;
       const data = line.slice(5).trim();
       if (data === "[DONE]") {
-          // 部分 API 在 [DONE] 前不单独发 finish_reason: "tool_calls"
-          // 此处兜底：如果还有未 yield 的 toolCalls，先 yield 再退出
-          const pending = Object.values(pendingToolCalls);
-          if (pending.length > 0) yield { toolCalls: pending };
-          return;
-        }
+        // 部分 API 在 [DONE] 前不单独发 finish_reason: "tool_calls"，此处兜底
+        const pending = flushToolCalls();
+        if (pending) yield pending;
+        return;
+      }
 
       try {
         const event = JSON.parse(data);
         const choice = event.choices?.[0];
         if (!choice) continue;
+
+        // Ollama 用 reasoning，DeepSeek 等用 reasoning_content
+        const reasoning = choice.delta?.reasoning ?? choice.delta?.reasoning_content;
+        if (reasoning) yield { reasoning };
 
         const text = choice.delta?.content;
         if (text) yield { text };
@@ -103,13 +187,18 @@ async function* readStream(response: Response): AsyncGenerator<{ text?: string; 
         }
 
         if (choice.finish_reason === "tool_calls") {
-          yield { toolCalls: Object.values(pendingToolCalls) };
+          const pending = flushToolCalls();
+          if (pending) yield pending;
         }
       } catch {
         // 忽略非 JSON 行
       }
     }
   }
+
+  // 流直接结束、没有 [DONE] 时同样兜底
+  const pending = flushToolCalls();
+  if (pending) yield pending;
 }
 
 // ==================== 文件操作确认机制 ====================
@@ -128,56 +217,87 @@ export interface ConfirmRequest {
   path?: string;       // 涉及的路径（方便用户判断）
 }
 
+// 等待用户确认；超时或请求被中止时视为拒绝
+function waitForConfirm(id: string, signal?: AbortSignal): Promise<"approved" | "denied" | "timeout"> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => finish("timeout"), 600_000);
+    const onAbort = () => finish("denied");
+    function finish(r: "approved" | "denied" | "timeout") {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      pendingConfirms.delete(id);
+      resolve(r);
+    }
+    pendingConfirms.set(id, (approved) => finish(approved ? "approved" : "denied"));
+    if (signal?.aborted) return finish("denied");
+    signal?.addEventListener("abort", onAbort);
+  });
+}
+
 // ==================== 执行 tool calls ====================
+
+async function callTool(call: ToolCall, args: Record<string, unknown>, ctx: SkillContext, webSearch: boolean) {
+  const name = call.function.name;
+  if (name.startsWith("mcp__")) return callMcpTool(name, args);
+  if (WEB_TOOL_NAMES.has(name)) {
+    if (!webSearch) return "联网功能当前已关闭，无法使用该工具。请直接根据已有知识回答，并告诉用户可以打开「联网」开关。";
+    return WEB_SKILLS.find((s) => s.definition.function.name === name)!.execute(args, ctx);
+  }
+  return executeSkill(name, args, ctx);
+}
+
+// 给前端展示的一句话工具说明
+function describeTool(name: string, args: Record<string, unknown>) {
+  if (name === "web_search") return `🔍 搜索：${String(args.query ?? "")}`;
+  if (name === "fetch_url") return `🌐 读取网页：${String(args.url ?? "")}`;
+  if (name === "get_weather") return `🌤 查询天气：${String(args.city ?? "")}`;
+  return `🔧 调用工具：${name.replace(/^mcp__/, "")}`;
+}
 
 async function* runToolCalls(
   toolCalls: ToolCall[],
-  ctx: SkillContext
-): AsyncGenerator<string, Message[]> {
+  ctx: SkillContext,
+  webSearch: boolean,
+  signal?: AbortSignal
+): AsyncGenerator<ChatEvent, Message[]> {
   const results: Message[] = [];
 
   for (const call of toolCalls) {
     let result: string;
     try {
       const args = JSON.parse(call.function.arguments || "{}");
-      const isMcpWriteTool = call.function.name.startsWith("mcp__") &&
-        FS_WRITE_TOOLS.has(call.function.name.replace(/^mcp__/, ""));
-      const isSkillConfirm = !call.function.name.startsWith("mcp__") &&
-        SKILL_CONFIRM_SET.has(call.function.name);
-      const isFsTool = isMcpWriteTool || isSkillConfirm;
+      const name = call.function.name;
+      const isMcp = name.startsWith("mcp__");
+      const needConfirm = isMcp
+        ? FS_WRITE_TOOLS.has(name.replace(/^mcp__/, ""))
+        : SKILL_CONFIRM_SET.has(name);
 
-      if (isFsTool) {
-        // 生成确认请求，发给前端
+      yield { type: "tool", name, summary: describeTool(name, args) };
+
+      if (needConfirm) {
         const id = Math.random().toString(36).slice(2);
-        const toolName = call.function.name.replace(/^mcp__/, "");
-        const req: ConfirmRequest = { id, tool: toolName, path: args.path ?? args.source ?? "" };
-        yield `[CONFIRM:${JSON.stringify(req)}]`;
+        const request: ConfirmRequest = {
+          id,
+          tool: name.replace(/^mcp__/, ""),
+          path: args.path ?? args.source ?? "",
+        };
+        yield { type: "confirm", request };
 
-        // 挂起，等待用户操作（最多 10 分钟）
-        let timedOut = false;
-        const approved = await Promise.race([
-          new Promise<boolean>((resolve) => pendingConfirms.set(id, resolve)),
-          new Promise<boolean>((resolve) => setTimeout(() => { timedOut = true; resolve(false); }, 600_000)),
-        ]);
-        pendingConfirms.delete(id);
-
-        if (!approved) {
-          result = timedOut ? "确认超时（10 分钟），操作已自动取消。" : "用户已拒绝该操作。";
+        const outcome = await waitForConfirm(id, signal);
+        if (outcome === "approved") {
+          result = await callTool(call, args, ctx, webSearch);
         } else {
-          result = call.function.name.startsWith("mcp__")
-            ? await callMcpTool(call.function.name, args)
-            : await executeSkill(call.function.name, args, ctx);
+          result = outcome === "timeout" ? "确认超时（10 分钟），操作已自动取消。" : "用户已拒绝该操作。";
         }
       } else {
-        result = call.function.name.startsWith("mcp__")
-          ? await callMcpTool(call.function.name, args)
-          : await executeSkill(call.function.name, args, ctx);
+        result = await callTool(call, args, ctx, webSearch);
       }
     } catch (e) {
       result = `工具调用失败: ${e instanceof Error ? e.message : String(e)}`;
     }
 
-    results.push({ role: "tool" as Role, tool_call_id: call.id, content: result });
+    signal?.throwIfAborted();
+    results.push({ role: "tool", tool_call_id: call.id, content: result });
   }
 
   return results;
@@ -185,14 +305,51 @@ async function* runToolCalls(
 
 // ==================== 主入口 ====================
 
-export async function* chat(
-  sessionId: string,
-  input: string,
-  model?: string,
-  location?: { lat: number; lon: number }
-) {
-  const history = getHistory(sessionId);
-  history.push({ role: "user", content: input });
+// 估算一条消息占用的字符数（附件按实际大小粗估，图片按固定值）
+function messageSize(m: Message) {
+  let n = m.content.length + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
+  for (const a of m.attachments ?? []) n += a.kind === "image" ? 3000 : Math.min(a.size, 30_000);
+  return n;
+}
+
+// 从最新往前按「轮」保留历史，一轮 = 一条 user 消息及其后的全部回复/工具消息，
+// 保证工具调用和工具结果不会被拆开；最新一轮总是保留
+function trimHistory(history: Message[], budget: number) {
+  const turns: Message[][] = [];
+  for (const m of history) {
+    if (m.role === "user" || turns.length === 0) turns.push([m]);
+    else turns[turns.length - 1].push(m);
+  }
+  let used = 0;
+  let start = turns.length;
+  while (start > 0) {
+    const size = turns[start - 1].reduce((s, m) => s + messageSize(m), 0);
+    if (start < turns.length && used + size > budget) break;
+    used += size;
+    start--;
+  }
+  return { kept: turns.slice(start).flat(), dropped: start };
+}
+
+function todayString() {
+  return new Date().toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric", weekday: "long" });
+}
+
+export async function* chat(sessionId: string, input: string, opts: ChatOptions = {}): AsyncGenerator<ChatEvent> {
+  const { model, location, attachments, webSearch = false, regenerate = false, signal } = opts;
+  const session = await getSession(sessionId);
+  const history = session.messages;
+
+  if (regenerate) {
+    // 回退到最后一条 user 消息，丢掉它之后的回复和工具调用，再重新生成
+    let lastUser = history.length - 1;
+    while (lastUser >= 0 && history[lastUser].role !== "user") lastUser--;
+    if (lastUser < 0) throw new Error("没有可以重新生成的消息");
+    history.splice(lastUser + 1);
+  } else {
+    history.push({ role: "user", content: input, ...(attachments?.length ? { attachments } : {}) });
+  }
+  if (!session.title) session.title = makeTitle(input || attachments?.map((a) => a.name).join("、") || "新对话");
 
   const ctx: SkillContext = { location };
   const usedModel = model ?? config.model.name;
@@ -208,43 +365,68 @@ export async function* chat(
     }
   }
 
-  const messages: Message[] = [
-    { role: "system", content: config.chat.systemPrompt + locationHint },
-    ...history,
-  ];
+  const webHint = webSearch
+    ? `\n\n今天是${todayString()}。你可以联网：涉及最新信息、新闻、价格、版本号或你不确定的事实时，先用 web_search 搜索，必要时用 fetch_url 读原文，回答时用 [标题](链接) 的形式注明来源。`
+    : "";
+
+  const systemMsg: Message = { role: "system", content: config.chat.systemPrompt + locationHint + webHint };
+  const { kept, dropped } = trimHistory(history, config.chat.historyBudget);
+  if (dropped > 0) {
+    yield { type: "notice", message: `对话较长，最早的 ${dropped} 轮没有发给模型（完整记录仍保存在会话里）。` };
+  }
+  const messages: Message[] = [systemMsg, ...kept];
+  const newMessagesStart = messages.length;
+
+  const notices: ChatEvent[] = [];
+  const streamReq = () => ({
+    sessionId, messages, model: usedModel, webSearch, signal,
+    onNotice: (message: string) => { notices.push({ type: "notice", message }); },
+  });
 
   let assistantText = "";
-  let toolCalls: ToolCall[] | undefined;
+  let reasoningText = "";
+  const withReasoning = () => (reasoningText ? { reasoning: reasoningText } : {});
 
-  for await (const chunk of readStream(await fetchStream(messages, usedModel))) {
-    if (chunk.text) { assistantText += chunk.text; yield chunk.text; }
-    if (chunk.toolCalls) toolCalls = chunk.toolCalls;
-  }
+  try {
+    while (true) {
+      let toolCalls: ToolCall[] | undefined;
+      assistantText = "";
+      reasoningText = "";
 
-  // 循环处理多轮工具调用，直到模型不再请求工具为止
-  while (toolCalls && toolCalls.length > 0) {
-    messages.push({ role: "assistant", content: "", tool_calls: toolCalls });
-    yield "[CLEAR]";
+      const response = await fetchStream(streamReq());
+      yield* notices.splice(0);
+      for await (const chunk of readStream(response)) {
+        if (chunk.reasoning) { reasoningText += chunk.reasoning; yield { type: "reasoning", text: chunk.reasoning }; }
+        if (chunk.text) { assistantText += chunk.text; yield { type: "text", text: chunk.text }; }
+        if (chunk.toolCalls) toolCalls = chunk.toolCalls;
+      }
 
-    const toolResults: Message[] = [];
-    const gen = runToolCalls(toolCalls, ctx);
-    let step = await gen.next();
-    while (!step.done) {
-      yield step.value;          // 转发 [CONFIRM:...] 或其他中间事件
-      step = await gen.next();
+      if (!toolCalls || toolCalls.length === 0) break;
+
+      // 工具调用中：清掉前端已显示的过渡文字，等工具结果回来再继续生成
+      yield { type: "clear" };
+      const gen = runToolCalls(toolCalls, ctx, webSearch, signal);
+      let step = await gen.next();
+      while (!step.done) {
+        yield step.value;
+        step = await gen.next();
+      }
+
+      // 工具调用和结果成对写入，保证中途中止时历史里不会留下没有结果的 tool_calls
+      messages.push({ role: "assistant", content: assistantText, tool_calls: toolCalls, ...withReasoning() }, ...step.value);
+      assistantText = "";
+      reasoningText = "";
     }
-    toolResults.push(...step.value);  // generator return 值即 Message[]
-    messages.push(...toolResults);
-
-    yield "\n\n";
-    assistantText = "";
-    toolCalls = undefined;
-
-    for await (const chunk of readStream(await fetchStream(messages, usedModel))) {
-      if (chunk.text) { assistantText += chunk.text; yield chunk.text; }
-      if (chunk.toolCalls) toolCalls = chunk.toolCalls;
+  } finally {
+    if (assistantText) messages.push({ role: "assistant", content: assistantText, ...withReasoning() });
+    // 把本轮的工具调用、工具结果和最终回复都写回历史并落盘
+    history.push(...messages.slice(newMessagesStart));
+    session.model = usedModel;
+    session.updatedAt = Date.now();
+    try {
+      await saveSession(session);
+    } catch (e) {
+      console.error("[session save error]", e);
     }
   }
-
-  history.push({ role: "assistant", content: assistantText });
 }

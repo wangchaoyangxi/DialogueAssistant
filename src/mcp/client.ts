@@ -1,6 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import path from "path";
+import appConfig from "../config";
 
 // ==================== 服务器配置 ====================
 
@@ -20,13 +21,11 @@ export const MCP_SERVERS: McpServerConfig[] = [
   },
 
   // 文件系统（读写本地文件，无需 Key）
+  // 可访问目录由 MCP_FILESYSTEM_PATH 指定，多个目录用英文逗号分隔，默认只开放 ./workspace
   {
     name: "filesystem",
     command: path.resolve("node_modules/.bin/mcp-server-filesystem"),
-    args: [
-      "C:\\",
-      "D:\\",
-    ],
+    args: appConfig.fsRoots,
   },
 
   // ── 在这里添加更多外部 MCP 服务器 ─────────────────────
