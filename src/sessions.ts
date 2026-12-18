@@ -19,12 +19,27 @@ export type Message = {
   tool_calls?: ToolCall[];
   reasoning?: string;   // 只用于回显，发给模型前会去掉
   attachments?: Attachment[];  // 只在 user 消息上，发给模型前会转换成多模态内容
+  citations?: Citation[];      // 只在最终 assistant 回复上，记录本轮检索到的知识库片段
+  steps?: string[];            // 工具步骤摘要，只用于展示
+  notices?: string[];          // 提示信息（如知识库检索失败），只用于展示
+  error?: string;              // 本轮生成失败时的原因，只用于展示
 };
+
+// 知识库检索命中的片段，回复里的 [n] 对应 citations[n-1]
+export interface Citation {
+  n: number;
+  docId: string;
+  docName: string;
+  page?: number;
+  text: string;
+  score: number;
+}
 
 export interface Session {
   id: string;
   title: string;
   model?: string;
+  kbId?: string;
   createdAt: number;
   updatedAt: number;
   messages: Message[];
@@ -34,6 +49,7 @@ export interface SessionSummary {
   id: string;
   title: string;
   model?: string;
+  kbId?: string;
   updatedAt: number;
 }
 
@@ -42,6 +58,10 @@ export interface DisplayMessage {
   content: string;
   reasoning?: string;
   attachments?: Attachment[];
+  citations?: Citation[];
+  steps?: string[];
+  notices?: string[];
+  error?: string;
 }
 
 const SESSIONS_DIR = path.resolve(process.env.SESSIONS_DIR ?? "./data/sessions");
@@ -94,7 +114,8 @@ export function getSession(id: string): Promise<Session> {
 const writeChains = new Map<string, Promise<void>>();
 
 export function saveSession(session: Session): Promise<void> {
-  if (session.messages.length === 0) return Promise.resolve();
+  // 既没消息也没挂知识库的空会话不落盘，避免点了「新建对话」就留下空文件
+  if (session.messages.length === 0 && !session.kbId) return Promise.resolve();
   const prev = writeChains.get(session.id) ?? Promise.resolve();
   const next = prev.then(async () => {
     await fs.mkdir(SESSIONS_DIR, { recursive: true });
@@ -124,7 +145,7 @@ export async function listSessions(): Promise<SessionSummary[]> {
       .map(async (f): Promise<SessionSummary | null> => {
         try {
           const s = JSON.parse(await fs.readFile(path.join(SESSIONS_DIR, f), "utf8")) as Session;
-          return { id: s.id, title: s.title, model: s.model, updatedAt: s.updatedAt };
+          return { id: s.id, title: s.title, model: s.model, kbId: s.kbId, updatedAt: s.updatedAt };
         } catch {
           return null;
         }
@@ -157,8 +178,16 @@ export function toDisplay(messages: Message[]): DisplayMessage[] {
       reasoning = "";
     } else if (m.role === "assistant") {
       if (m.reasoning) reasoning += m.reasoning;
-      if (!m.tool_calls?.length && m.content) {
-        out.push({ role: "bot", content: m.content, ...(reasoning ? { reasoning } : {}) });
+      if (!m.tool_calls?.length && (m.content || m.error || m.notices?.length)) {
+        out.push({
+          role: "bot",
+          content: m.content,
+          ...(reasoning ? { reasoning } : {}),
+          ...(m.citations?.length ? { citations: m.citations } : {}),
+          ...(m.steps?.length ? { steps: m.steps } : {}),
+          ...(m.notices?.length ? { notices: m.notices } : {}),
+          ...(m.error ? { error: m.error } : {}),
+        });
         reasoning = "";
       }
     }

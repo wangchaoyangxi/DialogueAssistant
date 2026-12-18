@@ -3,7 +3,9 @@ import MessageItem from "./components/MessageItem";
 import InputArea from "./components/InputArea";
 import ConfirmDialog, { type ConfirmRequest } from "./components/ConfirmDialog";
 import Sidebar, { type SessionSummary } from "./components/Sidebar";
+import KbPanel from "./components/KbPanel";
 import { FREE_MODELS, type Model } from "./models";
+import { kbApi, type Citation, type KbMeta } from "./kb";
 import "./App.css";
 
 export interface Attachment {
@@ -22,6 +24,7 @@ export interface Message {
   attachments?: Attachment[];
   steps?: string[];
   notices?: string[];
+  citations?: Citation[];
 }
 
 type ChatEvent =
@@ -30,6 +33,7 @@ type ChatEvent =
   | { type: "clear" }
   | { type: "tool"; name: string; summary: string }
   | { type: "notice"; message: string }
+  | { type: "citations"; citations: Citation[] }
   | { type: "confirm"; request: ConfirmRequest }
   | { type: "error"; message: string }
   | { type: "done" };
@@ -63,16 +67,25 @@ export default function App() {
   const [confirmReq, setConfirmReq] = useState<ConfirmRequest | null>(null);
   const [ollamaModels, setOllamaModels] = useState<Model[]>([]);
   const [webSearch, setWebSearch] = useState(() => localStorage.getItem(WEB_KEY) === "1");
+  const [kbs, setKbs] = useState<KbMeta[]>([]);
+  const [kbId, setKbId] = useState<string | null>(null);
+  const [kbPanelOpen, setKbPanelOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  function refreshKbs() {
+    kbApi.list().then((d) => setKbs(d.kbs)).catch(() => {});
+  }
 
   useEffect(() => {
     getGeolocation().then(setLocation);
     fetch("/api/ollama/models")
       .then((r) => r.json())
-      .then((d: { models: Model[] }) => setOllamaModels(d.models ?? []))
+      // 向量模型不能用来对话，不放进模型下拉框
+      .then((d: { models: Model[] }) => setOllamaModels((d.models ?? []).filter((m) => !/embed|bge-|nomic-embed|mxbai/i.test(m.id))))
       .catch(() => {});
     refreshSessions();
+    refreshKbs();
   }, []);
 
   useEffect(() => {
@@ -87,12 +100,14 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(SESSION_KEY, sessionId);
     let cancelled = false;
+    setKbId(null);
     fetch(`/api/sessions/${sessionId}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((d: { messages: Message[]; model?: string } | null) => {
+      .then((d: { messages: Message[]; model?: string; kbId?: string } | null) => {
         if (cancelled || !d) return;
         setMessages(d.messages ?? []);
         if (d.model) setModel(d.model);
+        setKbId(d.kbId ?? null);
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -194,6 +209,9 @@ export default function App() {
           notices.push(event.message);
           updateLastBot((m) => ({ ...m, notices: [...notices] }));
           break;
+        case "citations":
+          updateLastBot((m) => ({ ...m, citations: event.citations }));
+          break;
         case "confirm":
           setConfirmReq(event.request);
           break;
@@ -256,6 +274,25 @@ export default function App() {
     abortRef.current?.abort();
   }
 
+  async function changeKb(value: string) {
+    if (value === "__manage__") {
+      setKbPanelOpen(true);
+      return;
+    }
+    const next = value || null;
+    const prev = kbId;
+    setKbId(next);
+    try {
+      await kbApi.attach(sessionId, next);
+      refreshSessions();
+    } catch (e) {
+      setKbId(prev);
+      alert(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  const currentKb = kbs.find((k) => k.id === kbId);
+
   const modelKnown = FREE_MODELS.some((m) => m.id === model) || ollamaModels.some((m) => m.id === model);
 
   return (
@@ -271,32 +308,52 @@ export default function App() {
 
       <div className="app">
         <header className="header">
-          <span>🤖 聊天机器人</span>
-          <select
-            className="model-select"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            disabled={loading}
-          >
-            {!modelKnown && <option value={model}>{model}</option>}
-            <optgroup label="OpenRouter 免费模型">
-              {FREE_MODELS.map((m) => (
-                <option key={m.id} value={m.id}>{m.name}</option>
+          <span>📖 知语</span>
+          <div className="header-controls">
+            <select
+              className="model-select"
+              value={kbId ?? ""}
+              onChange={(e) => void changeKb(e.target.value)}
+              disabled={loading}
+              title="给当前会话挂上知识库后，每次提问都会先检索知识库"
+            >
+              <option value="">📚 不使用知识库</option>
+              {kbId && !currentKb && <option value={kbId}>📚 （知识库已删除）</option>}
+              {kbs.map((k) => (
+                <option key={k.id} value={k.id}>📚 {k.name}</option>
               ))}
-            </optgroup>
-            {ollamaModels.length > 0 && (
-              <optgroup label="本地 Ollama">
-                {ollamaModels.map((m) => (
+              <option value="__manage__">⚙️ 管理知识库…</option>
+            </select>
+            <select
+              className="model-select"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              disabled={loading}
+            >
+              {!modelKnown && <option value={model}>{model}</option>}
+              <optgroup label="OpenRouter 免费模型">
+                {FREE_MODELS.map((m) => (
                   <option key={m.id} value={m.id}>{m.name}</option>
                 ))}
               </optgroup>
-            )}
-          </select>
+              {ollamaModels.length > 0 && (
+                <optgroup label="本地 Ollama">
+                  {ollamaModels.map((m) => (
+                    <option key={m.id} value={m.id}>{m.name}</option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+          </div>
         </header>
 
         <div className="messages">
           {messages.length === 0 && (
-            <div className="empty">有什么我可以帮你的吗？</div>
+            <div className="empty">
+              {currentKb
+                ? `已挂载知识库「${currentKb.name}」，提问时会先在 ${currentKb.docs.length} 个文档里检索`
+                : "有什么我可以帮你的吗？"}
+            </div>
           )}
           {messages.map((msg, i) => (
             <MessageItem
@@ -326,6 +383,14 @@ export default function App() {
         <ConfirmDialog
           request={confirmReq}
           onResult={() => setConfirmReq(null)}
+        />
+      )}
+
+      {kbPanelOpen && (
+        <KbPanel
+          initialKbId={kbId ?? undefined}
+          onClose={() => { setKbPanelOpen(false); refreshKbs(); }}
+          onChanged={refreshKbs}
         />
       )}
     </div>

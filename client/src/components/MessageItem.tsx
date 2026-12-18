@@ -48,10 +48,28 @@ function CopyButton({ text, className }: { text: string; className?: string }) {
   );
 }
 
+const CITE_HREF = /^#cite-(\d+)$/;
+
+// 把正文里的 [n] 换成 Markdown 链接 [n](#cite-n)，由 a 组件渲染成角标。
+// 只替换确实存在的编号，跳过代码块和行内代码，也不动已经是链接的 [n](...)
+function linkCitations(text: string, nums: Set<number>) {
+  return text
+    .split(/(```[\s\S]*?(?:```|$)|`[^`\n]*`)/)
+    .map((part, i) => {
+      if (i % 2 === 1) return part;
+      return part.replace(/\[(\d{1,2})\](?!\()/g, (m, n: string) => (nums.has(Number(n)) ? `[${n}](#cite-${n})` : m));
+    })
+    .join("");
+}
+
 // 放在组件外部保证引用稳定，否则每次渲染都会被当成新组件，代码块整块重新挂载
 const MARKDOWN_COMPONENTS: Components = {
-  a({ children, ...props }) {
-    return <a {...props} target="_blank" rel="noopener noreferrer">{children}</a>;
+  a({ children, href, node: _node, ...props }) {
+    const cite = href?.match(CITE_HREF);
+    if (cite) {
+      return <a href={href} className="cite-ref" data-n={cite[1]} title={`查看参考资料 ${cite[1]}`}>{cite[1]}</a>;
+    }
+    return <a {...props} href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
   },
   code({ className, children, ...props }) {
     const match = /language-(\w+)/.exec(className || "");
@@ -77,6 +95,18 @@ export default function MessageItem({ message, sessionId, streaming, canRegenera
   const isBot = message.role === "bot";
   const reasoningActive = streaming && !!message.reasoning && !message.content;
   const fileUrl = (id: string) => `/api/sessions/${sessionId}/files/${id}`;
+  const [openCite, setOpenCite] = useState<number | null>(null);
+  const citeNums = new Set(message.citations?.map((c) => c.n) ?? []);
+
+  // 点击正文里的 [n] 角标，展开对应的参考资料
+  function handleContentClick(e: React.MouseEvent) {
+    const a = (e.target as HTMLElement).closest("a.cite-ref") as HTMLAnchorElement | null;
+    if (!a) return;
+    e.preventDefault();
+    const n = Number(a.dataset.n);
+    setOpenCite(n);
+    a.closest(".message")?.querySelector(`.citation[data-n="${n}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
 
   return (
     <div className={`message ${message.role}`}>
@@ -102,10 +132,36 @@ export default function MessageItem({ message, sessionId, streaming, canRegenera
               <span />
             </span>
           ) : message.content ? (
-            <ReactMarkdown components={MARKDOWN_COMPONENTS}>
-              {message.content}
-            </ReactMarkdown>
+            <div onClick={handleContentClick}>
+              <ReactMarkdown components={MARKDOWN_COMPONENTS}>
+                {citeNums.size ? linkCitations(message.content, citeNums) : message.content}
+              </ReactMarkdown>
+            </div>
           ) : null}
+          {message.citations && message.citations.length > 0 && !streaming && (
+            <div className="citations">
+              <div className="citations-title">📚 参考资料</div>
+              {message.citations.map((c) => (
+                <details
+                  key={c.n}
+                  data-n={c.n}
+                  className="citation"
+                  open={openCite === c.n}
+                  onToggle={(e) => {
+                    const open = (e.currentTarget as HTMLDetailsElement).open;
+                    setOpenCite((cur) => (open ? c.n : cur === c.n ? null : cur));
+                  }}
+                >
+                  <summary>
+                    <span className="citation-n">{c.n}</span>
+                    {c.docName}{c.page ? ` · 第 ${c.page} 页` : ""}
+                    <span className="citation-score">相关度 {c.score.toFixed(2)}</span>
+                  </summary>
+                  <div className="citation-text">{c.text}</div>
+                </details>
+              ))}
+            </div>
+          )}
           {streaming && message.content && <span className="cursor" />}
           {message.error && <div className="message-error">⚠️ {message.error}</div>}
           {!streaming && (message.content || canRegenerate) && (

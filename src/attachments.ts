@@ -115,7 +115,7 @@ type ContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } };
 
-export type ApiMessage = Omit<Message, "content" | "attachments" | "reasoning"> & {
+export type ApiMessage = Omit<Message, "content" | "attachments" | "reasoning" | "citations"> & {
   content: string | ContentPart[];
 };
 
@@ -154,7 +154,7 @@ async function buildUserContent(sessionId: string, m: Message, includeImages: bo
 
 export async function toApiMessages(sessionId: string, messages: Message[], includeImages: boolean): Promise<ApiMessage[]> {
   return Promise.all(messages.map(async (m) => {
-    const { reasoning: _r, attachments: _a, ...rest } = m;
+    const { reasoning: _r, attachments: _a, citations: _c, steps: _s, notices: _n, error: _e, ...rest } = m;
     if (m.role !== "user" || !m.attachments?.length) return rest;
     return { ...rest, content: await buildUserContent(sessionId, m, includeImages) };
   }));

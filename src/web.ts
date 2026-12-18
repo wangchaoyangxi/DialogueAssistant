@@ -172,6 +172,53 @@ function decodeBody(buf: Buffer, contentType: string) {
   }
 }
 
+export interface FetchedPage {
+  url: string;
+  title?: string;
+  contentType: string;
+  isText: boolean;
+  text: string;
+}
+
+// 读取公网网页的完整正文（最多 3MB），每一跳都检查不是本机或内网地址
+export async function fetchPublicPage(raw: string): Promise<FetchedPage> {
+  let url = await assertPublicUrl(raw);
+  let res: Response | undefined;
+
+  for (let hop = 0; hop < 5; hop++) {
+    res = await fetch(url, {
+      headers: { "user-agent": UA, "accept-language": "zh-CN,zh;q=0.9,en;q=0.8" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const loc = res.headers.get("location");
+    if (res.status >= 300 && res.status < 400 && loc) {
+      url = await assertPublicUrl(new URL(loc, url).toString());
+      continue;
+    }
+    break;
+  }
+  if (!res || (res.status >= 300 && res.status < 400)) throw new Error("跳转次数过多");
+  if (!res.ok) throw new Error(`读取失败：HTTP ${res.status}`);
+
+  const contentType = res.headers.get("content-type") ?? "";
+  if (!/text\/|html|json|xml/i.test(contentType)) {
+    await res.body?.cancel().catch(() => {});
+    return { url: url.toString(), contentType, isText: false, text: "" };
+  }
+  const body = decodeBody(await readLimited(res), contentType);
+  const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(body)?.[1];
+  return {
+    url: url.toString(),
+    title: title ? stripTags(title) : undefined,
+    contentType,
+    isText: true,
+    text: /html/i.test(contentType) ? htmlToText(body) : body,
+  };
+}
+
+export { htmlToText };
+
 const fetchUrlSkill: Skill = {
   definition: {
     type: "function",
@@ -188,37 +235,15 @@ const fetchUrlSkill: Skill = {
     },
   },
   async execute(args) {
-    let url = await assertPublicUrl(String(args.url ?? ""));
-    let res: Response | undefined;
-
-    // 手动跟随跳转，每一跳都重新检查地址
-    for (let hop = 0; hop < 5; hop++) {
-      res = await fetch(url, {
-        headers: { "user-agent": UA, "accept-language": "zh-CN,zh;q=0.9,en;q=0.8" },
-        redirect: "manual",
-        signal: AbortSignal.timeout(15_000),
-      });
-      const loc = res.headers.get("location");
-      if (res.status >= 300 && res.status < 400 && loc) {
-        url = await assertPublicUrl(new URL(loc, url).toString());
-        continue;
-      }
-      break;
-    }
-    if (!res || (res.status >= 300 && res.status < 400)) throw new Error("跳转次数过多");
-    if (!res.ok) throw new Error(`读取失败：HTTP ${res.status}`);
-
-    const type = res.headers.get("content-type") ?? "";
-    if (!/text\/|html|json|xml/i.test(type)) return `该链接不是网页（${type || "未知类型"}），无法读取正文。`;
-
-    const raw = decodeBody(await readLimited(res), type);
-    const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw)?.[1];
-    let text = /html/i.test(type) ? htmlToText(raw) : raw;
+    const page = await fetchPublicPage(String(args.url ?? ""));
+    if (!page.isText) return `该链接不是网页（${page.contentType || "未知类型"}），无法读取正文。`;
+    const { url, title } = page;
+    let text = page.text;
     const truncated = text.length > MAX_CHARS;
     if (truncated) text = text.slice(0, MAX_CHARS);
 
     return [
-      title ? `标题：${stripTags(title)}` : null,
+      title ? `标题：${title}` : null,
       `网址：${url}`,
       "",
       text,

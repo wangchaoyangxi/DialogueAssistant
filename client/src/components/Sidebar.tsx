@@ -4,6 +4,7 @@ export interface SessionSummary {
   id: string;
   title: string;
   model?: string;
+  kbId?: string;
   updatedAt: number;
 }
 
@@ -39,7 +40,7 @@ export default function Sidebar({ sessions, currentId, disabled, onNew, onSelect
             onClick={() => !disabled && s.id !== currentId && onSelect(s.id)}
             title={s.title}
           >
-            <div className="session-title">{s.title || "新对话"}</div>
+            <div className="session-title">{s.kbId ? "📚 " : ""}{s.title || "新对话"}</div>
             <div className="session-meta">{formatTime(s.updatedAt)}</div>
             <button
               className="session-delete"
